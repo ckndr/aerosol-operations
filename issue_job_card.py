@@ -274,7 +274,7 @@ def evaluate_job_card(wb, card_no, products_db, bom_db, issued_cards, card_row_m
             if uom == "Box":
                 req_qty = math.ceil(gross_val * order_qty / 1000.0)
             elif uom == "PLT":
-                req_qty = round(gross_val * order_qty / 1000.0)
+                req_qty = max(1, round(gross_val * order_qty / 1000.0)) if order_qty > 0 else 0
             else:
                 req_qty = round(gross_val * order_qty / 1000.0, 2)
 
@@ -359,11 +359,13 @@ def generate_frozen_excel(card_data, target_path):
         if h is not None:
             ws.row_dimensions[r].height = h
             
-    # Copy cell styles from original
+    # Copy cell styles and static non-formula labels from original
     for r in range(1, ws_src.max_row + 1):
         for c in range(1, ws_src.max_column + 1):
             c_src = ws_src.cell(r, c)
             c_dst = ws.cell(r, c)
+            if c_src.value is not None and not (isinstance(c_src.value, str) and c_src.value.startswith('=')):
+                c_dst.value = c_src.value
             if c_src.has_style:
                 c_dst.font = copy(c_src.font)
                 c_dst.fill = copy(c_src.fill)
@@ -376,13 +378,14 @@ def generate_frozen_excel(card_data, target_path):
         ws.merge_cells(str(m))
         
     # Write static evaluated values
-    ws['A1'].value = f"Job Card – {card_data['prod_name']}"
+    ws['A1'].value = None
+    ws['D1'].value = f"Job Card – {card_data['prod_name']}"
     ws['C4'].value = card_data['card_no']
     ws['H4'].value = card_data['issue_date_str']
     ws['L4'].value = card_data['pof_no']
     ws['C5'].value = card_data['customer']
     ws['H5'].value = card_data['prod_name']
-    ws['L5'].value = card_data['delivery_date_str']
+    ws['L5'].value = card_data['delivery_date_str'] or "—"
     ws['C6'].value = card_data['order_qty']
     ws['C6'].number_format = '#,##0'
     ws['H6'].value = card_data['tolerance']
@@ -419,7 +422,12 @@ def generate_frozen_excel(card_data, target_path):
         ws[f'A{r}'].value = mat['sr']
         ws[f'B{r}'].value = mat['material']
         ws[f'D{r}'].value = mat['item_name']
-        ws[f'I{r}'].value = mat['item_code']
+        raw_code = str(mat['item_code'] or "").strip()
+        if raw_code.isdigit():
+            ws[f'I{r}'].value = int(raw_code)
+            ws[f'I{r}'].number_format = '0'
+        else:
+            ws[f'I{r}'].value = mat['item_code']
         ws[f'K{r}'].value = mat['req_qty']
         if isinstance(mat['req_qty'], (int, float)):
             ws[f'K{r}'].number_format = '#,##0' if mat['unit'] in ('Box', 'PLT') else '#,##0.00'
@@ -440,8 +448,8 @@ def generate_frozen_excel(card_data, target_path):
     # Embed logo
     if os.path.exists(LOGO_PATH):
         img = OpenpyxlImage(LOGO_PATH)
-        img.width = 160
-        img.height = 45
+        img.width = 140
+        img.height = 38
         ws.add_image(img, "A1")
         
     os.makedirs(os.path.dirname(target_path), exist_ok=True)
@@ -650,7 +658,10 @@ def generate_job_card_pdf(card_data, target_pdf_path):
     ]
     
     for m in card_data['materials']:
-        req_str = f"{m['req_qty']:,}" if isinstance(m['req_qty'], (int, float)) else str(m['req_qty'])
+        if isinstance(m['req_qty'], (int, float)):
+            req_str = f"{int(m['req_qty']):,}" if m['unit'] in ('Box', 'PLT') else f"{m['req_qty']:,.2f}"
+        else:
+            req_str = str(m['req_qty'])
         mat_table_data.append([
             make_para(m['sr'], ParagraphStyle('C', parent=style_normal, alignment=1)),
             make_para(m['material'], style_normal),
@@ -737,7 +748,7 @@ def generate_job_card_pdf(card_data, target_pdf_path):
         [
             Paragraph(f"Doc No: <b>{card_data['card_no']}</b>", style_footer),
             Paragraph("Rev Status: <b>01</b>", style_footer),
-            Paragraph("Effective: <b>04-November-2026</b>", style_footer),
+            Paragraph(f"Effective: <b>{card_data['issue_date'].strftime('%d-%B-%Y')}</b>", style_footer),
             Paragraph("Page: <b>1 of 1</b>", ParagraphStyle('FR', parent=style_footer, alignment=2))
         ]
     ]
@@ -803,6 +814,10 @@ def update_monthly_archive(card_data, frozen_xlsx_path, pdf_rel_path):
             ws_idx.column_dimensions[cl].width = w
 
     ws_idx = wb_arch['Monthly_Index']
+    if "A1:N1" not in [str(m) for m in ws_idx.merged_cells.ranges]:
+        ws_idx.merge_cells("A1:N1")
+    ws_idx.row_dimensions[1].height = 28
+    ws_idx['A1'].alignment = Alignment(horizontal="left", vertical="center")
     
     tab_name = f"{card_data['issue_date'].strftime('%d%b')}_{card_data['card_no']}"
     tab_name = tab_name[:31]
@@ -824,7 +839,7 @@ def update_monthly_archive(card_data, frozen_xlsx_path, pdf_rel_path):
         sr_no, tab_name, card_data['card_no'], card_data['issue_date_str'],
         card_data['pof_no'], card_data['prod_name'], card_data['customer'],
         card_data['order_qty'], card_data['tolerance'], min_max_str,
-        card_data['delivery_date_str'], card_data['status'], jump_formula, pdf_formula
+        (card_data['delivery_date_str'] or "—"), card_data['status'], jump_formula, pdf_formula
     ]
     
     for c_idx, val in enumerate(idx_row_vals, start=1):
@@ -887,8 +902,8 @@ def update_monthly_archive(card_data, frozen_xlsx_path, pdf_rel_path):
     
     if os.path.exists(LOGO_PATH):
         img = OpenpyxlImage(LOGO_PATH)
-        img.width = 160
-        img.height = 45
+        img.width = 140
+        img.height = 38
         ws_dest.add_image(img, "A1")
 
     wb_arch.save(archive_path)
@@ -941,6 +956,13 @@ def update_master_hyperlinks(card_data, base_filename, tab_name):
         ws_ijc.cell(target_row, 15).font = font_hyper
         ws_ijc.cell(target_row, 15).alignment = align_center
         
+        if 'Job Card' in wb.sheetnames and os.path.exists(LOGO_PATH):
+            ws_jc = wb['Job Card']
+            ws_jc._images.clear()
+            img_m = OpenpyxlImage(LOGO_PATH)
+            img_m.width = 140
+            img_m.height = 38
+            ws_jc.add_image(img_m, "A1")
         wb.save(MASTER_PATH)
         print(f"  [OK] Output D (Master Table_Job_Cards Row {target_row} Relative Hyperlinks N & O updated)")
         
@@ -1019,7 +1041,7 @@ def main():
     elif active_card_no:
         cards_to_issue = [active_card_no]
     else:
-        cards_to_issue = ["AER-PL-SOR-03"]
+        cards_to_issue = ["SX26308ME001"]
         
     for c_id in cards_to_issue:
         process_job_card(c_id)
